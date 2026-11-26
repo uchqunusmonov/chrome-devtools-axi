@@ -640,6 +640,7 @@ examples:
 
   setup: `usage: chrome-devtools-axi setup hooks
 Install or repair agent SessionStart hooks for chrome-devtools-axi ambient context.
+Supports Claude Code, Codex, OpenCode, and Jcode ($JCODE_HOME/config.toml, default ~/.jcode/config.toml).
 
 examples:
   chrome-devtools-axi setup hooks`,
@@ -1780,7 +1781,7 @@ async function handleSetup(args: string[]): Promise<string> {
   installHooksOrThrow();
 
   return renderOutput([
-    "hooks:\n  status: installed\n  integrations: Claude Code, Codex, OpenCode",
+    "hooks:\n  status: installed\n  integrations: Claude Code, Codex, OpenCode, Jcode",
     renderHelp([
       "Restart your agent session to receive chrome-devtools-axi ambient context",
     ]),

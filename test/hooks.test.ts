@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it, expect, vi } from "vitest";
 
 const { installSessionStartHooks } = vi.hoisted(() => ({
@@ -16,10 +19,15 @@ vi.mock("axi-sdk-js", async () => {
 import {
   computeCodexConfigUpdate,
   computeHookUpdate,
+  computeJcodeConfigUpdate,
+  formatJcodeHookCommand,
   getHookTargets,
+  getJcodeConfigPath,
   installHooksOrThrow,
+  installJcodeSessionStartHook,
   shouldInstallHooksForExecPath,
 } from "../src/hooks.js";
+import { getCommandHelp, main } from "../src/cli.js";
 
 describe("installHooksOrThrow", () => {
   it("throws when the hook installer reports an internal install error", () => {
@@ -200,16 +208,46 @@ describe("shouldInstallHooksForExecPath", () => {
 });
 
 describe("getHookTargets", () => {
-  it("returns Claude and both Codex targets", () => {
-    const targets = getHookTargets();
-    expect(targets.length).toBe(3);
-    expect(targets.some((t) => t.path.includes(".claude"))).toBe(true);
-    expect(targets.some((t) => t.path.includes(".codex/hooks.json"))).toBe(
-      true,
-    );
-    expect(targets.some((t) => t.path.includes(".codex/config.toml"))).toBe(
-      true,
-    );
+  it("returns Claude, both Codex, and Jcode targets", () => {
+    const originalJcodeHome = process.env.JCODE_HOME;
+    delete process.env.JCODE_HOME;
+    try {
+      const targets = getHookTargets();
+      expect(targets.length).toBe(4);
+      expect(targets.some((t) => t.path.includes(".claude"))).toBe(true);
+      expect(targets.some((t) => t.path.includes(".codex/hooks.json"))).toBe(
+        true,
+      );
+      expect(targets.some((t) => t.path.includes(".codex/config.toml"))).toBe(
+        true,
+      );
+      expect(targets.some((t) => t.path.includes(".jcode/config.toml"))).toBe(
+        true,
+      );
+    } finally {
+      if (originalJcodeHome === undefined) {
+        delete process.env.JCODE_HOME;
+      } else {
+        process.env.JCODE_HOME = originalJcodeHome;
+      }
+    }
+  });
+
+  it("uses JCODE_HOME when set", () => {
+    const originalJcodeHome = process.env.JCODE_HOME;
+    process.env.JCODE_HOME = "/tmp/custom-jcode-home";
+    try {
+      const targets = getHookTargets();
+      expect(
+        targets.some((t) => t.path === "/tmp/custom-jcode-home/config.toml"),
+      ).toBe(true);
+    } finally {
+      if (originalJcodeHome === undefined) {
+        delete process.env.JCODE_HOME;
+      } else {
+        process.env.JCODE_HOME = originalJcodeHome;
+      }
+    }
   });
 
   it("Claude target reads from settings.json", () => {
@@ -227,6 +265,407 @@ describe("getHookTargets", () => {
       t.path.includes(".codex/config.toml"),
     );
     expect(codex!.path).toMatch(/config\.toml$/);
+  });
+
+  it("Jcode config target resolves $JCODE_HOME or defaults to ~/.jcode/config.toml", () => {
+    expect(getJcodeConfigPath("/home/tester", {})).toBe(
+      join("/home/tester", ".jcode", "config.toml"),
+    );
+    expect(getJcodeConfigPath("/home/tester", { JCODE_HOME: "   " })).toBe(
+      join("/home/tester", ".jcode", "config.toml"),
+    );
+    expect(
+      getJcodeConfigPath("/home/tester", { JCODE_HOME: "/var/tmp/jcode" }),
+    ).toBe(join("/var/tmp/jcode", "config.toml"));
+  });
+});
+
+describe("formatJcodeHookCommand", () => {
+  it("leaves plain binary names and paths without whitespace unchanged", () => {
+    expect(formatJcodeHookCommand("chrome-devtools-axi")).toBe(
+      "chrome-devtools-axi",
+    );
+    expect(formatJcodeHookCommand("/usr/local/bin/chrome-devtools-axi")).toBe(
+      "/usr/local/bin/chrome-devtools-axi",
+    );
+  });
+
+  it("quotes paths containing whitespace and avoids double-quoting", () => {
+    expect(
+      formatJcodeHookCommand("/Users/Jane Doe/bin/chrome-devtools-axi"),
+    ).toBe('"/Users/Jane Doe/bin/chrome-devtools-axi"');
+    expect(
+      formatJcodeHookCommand('"/Users/Jane Doe/bin/chrome-devtools-axi"'),
+    ).toBe('"/Users/Jane Doe/bin/chrome-devtools-axi"');
+  });
+});
+
+describe("computeJcodeConfigUpdate", () => {
+  it("creates a [hooks] section when config is empty or whitespace-only", () => {
+    const [updated, changed] = computeJcodeConfigUpdate(
+      "",
+      "chrome-devtools-axi",
+    );
+    expect(changed).toBe(true);
+    expect(updated).toBe('[hooks]\nsession_start = ["chrome-devtools-axi"]\n');
+
+    const [wsUpdated, wsChanged] = computeJcodeConfigUpdate(
+      "  \n\t\n",
+      "chrome-devtools-axi",
+    );
+    expect(wsChanged).toBe(true);
+    expect(wsUpdated).toBe(
+      '[hooks]\nsession_start = ["chrome-devtools-axi"]\n',
+    );
+  });
+
+  it("adds session_start to an existing [hooks] section while preserving other hooks", () => {
+    const input = [
+      "[hooks]",
+      'turn_end = "~/bin/jcode-turn-notify"',
+      "pre_tool_timeout_ms = 5000",
+      "",
+      "[model]",
+      'name = "claude-sonnet"',
+      "",
+    ].join("\n");
+    const [updated, changed] = computeJcodeConfigUpdate(
+      input,
+      "chrome-devtools-axi",
+    );
+    expect(changed).toBe(true);
+    expect(updated).toBe(
+      [
+        "[hooks]",
+        'turn_end = "~/bin/jcode-turn-notify"',
+        "pre_tool_timeout_ms = 5000",
+        'session_start = ["chrome-devtools-axi"]',
+        "",
+        "[model]",
+        'name = "claude-sonnet"',
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("merges an existing string session_start hook into a TOML array", () => {
+    const input =
+      '[hooks]\nsession_start = "~/bin/jcode-event-log" # observer\n';
+    const [updated, changed] = computeJcodeConfigUpdate(
+      input,
+      "chrome-devtools-axi",
+    );
+    expect(changed).toBe(true);
+    expect(updated).toBe(
+      '[hooks]\nsession_start = ["~/bin/jcode-event-log", "chrome-devtools-axi"] # observer\n',
+    );
+  });
+
+  it("merges a single-quoted literal string session_start hook into a TOML array", () => {
+    const input = "[hooks]\nsession_start = '~/bin/my hook #1'\n";
+    const [updated, changed] = computeJcodeConfigUpdate(
+      input,
+      "chrome-devtools-axi",
+    );
+    expect(changed).toBe(true);
+    expect(updated).toBe(
+      '[hooks]\nsession_start = ["~/bin/my hook #1", "chrome-devtools-axi"]\n',
+    );
+  });
+
+  it("replaces an empty string placeholder cleanly", () => {
+    const input = '[hooks]\nsession_start = "" # observer\n';
+    const [updated, changed] = computeJcodeConfigUpdate(
+      input,
+      "chrome-devtools-axi",
+    );
+    expect(changed).toBe(true);
+    expect(updated).toBe(
+      '[hooks]\nsession_start = ["chrome-devtools-axi"] # observer\n',
+    );
+  });
+
+  it("appends to an existing session_start array", () => {
+    const input =
+      '[hooks]\nsession_start = ["~/bin/hook-one", "~/bin/hook-two"]\n';
+    const [updated, changed] = computeJcodeConfigUpdate(
+      input,
+      "chrome-devtools-axi",
+    );
+    expect(changed).toBe(true);
+    expect(updated).toBe(
+      '[hooks]\nsession_start = ["~/bin/hook-one", "~/bin/hook-two", "chrome-devtools-axi"]\n',
+    );
+  });
+
+  it("appends cleanly to a multiline session_start array", () => {
+    const input = [
+      "[hooks]",
+      "session_start = [",
+      '  "~/bin/hook-one", # keep comment in parser',
+      '  "~/bin/hook-two",',
+      "]",
+      "",
+    ].join("\n");
+    const [updated, changed] = computeJcodeConfigUpdate(
+      input,
+      "chrome-devtools-axi",
+    );
+    expect(changed).toBe(true);
+    expect(updated).toBe(
+      [
+        "[hooks]",
+        "session_start = [",
+        '  "~/bin/hook-one",',
+        '  "~/bin/hook-two",',
+        '  "chrome-devtools-axi",',
+        "]",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("is idempotent on rerun for array, string, and multiline configs", () => {
+    const [first, firstChanged] = computeJcodeConfigUpdate(
+      "",
+      "chrome-devtools-axi",
+    );
+    expect(firstChanged).toBe(true);
+    const [second, secondChanged] = computeJcodeConfigUpdate(
+      first,
+      "chrome-devtools-axi",
+    );
+    expect(secondChanged).toBe(false);
+    expect(second).toBe(first);
+
+    const singleString = '[hooks]\nsession_start = "chrome-devtools-axi"\n';
+    expect(
+      computeJcodeConfigUpdate(singleString, "chrome-devtools-axi"),
+    ).toEqual([singleString, false]);
+
+    const mergedArray =
+      '[hooks]\nsession_start = ["~/bin/hook-one", "chrome-devtools-axi"]\n';
+    expect(
+      computeJcodeConfigUpdate(mergedArray, "chrome-devtools-axi"),
+    ).toEqual([mergedArray, false]);
+
+    const multiline = [
+      "[hooks]",
+      "session_start = [",
+      '  "~/bin/hook-one",',
+      '  "chrome-devtools-axi",',
+      "]",
+      "",
+    ].join("\n");
+    expect(computeJcodeConfigUpdate(multiline, "chrome-devtools-axi")).toEqual([
+      multiline,
+      false,
+    ]);
+  });
+
+  it("repairs stale managed paths and deduplicates managed entries", () => {
+    const staleString =
+      '[hooks]\nsession_start = "/old/path/chrome-devtools-axi"\n';
+    expect(
+      computeJcodeConfigUpdate(staleString, "/new/path/chrome-devtools-axi"),
+    ).toEqual([
+      '[hooks]\nsession_start = "/new/path/chrome-devtools-axi"\n',
+      true,
+    ]);
+
+    const staleArray =
+      '[hooks]\nsession_start = ["~/bin/user-hook", "/old/chrome-devtools-axi", "/older/chrome-devtools-axi"]\n';
+    expect(
+      computeJcodeConfigUpdate(staleArray, "/new/path/chrome-devtools-axi"),
+    ).toEqual([
+      '[hooks]\nsession_start = ["~/bin/user-hook", "/new/path/chrome-devtools-axi"]\n',
+      true,
+    ]);
+  });
+
+  it("preserves unrelated TOML sections, comments, array-of-tables, and multiline strings", () => {
+    const input = [
+      "# Top comment",
+      'provider = "claude"',
+      "",
+      "[custom]",
+      'session_start = "do-not-touch"',
+      'note = """',
+      "[hooks]",
+      'session_start = "fake-inside-string"',
+      '"""',
+      "",
+      "# [hooks]",
+      '# session_start = "commented-out"',
+      "[[profiles]]",
+      'name = "default"',
+      "",
+    ].join("\n");
+
+    const [updated, changed] = computeJcodeConfigUpdate(
+      input,
+      "chrome-devtools-axi",
+    );
+    expect(changed).toBe(true);
+    expect(updated).toBe(
+      `${input}\n[hooks]\nsession_start = ["chrome-devtools-axi"]\n`,
+    );
+    expect(computeJcodeConfigUpdate(updated, "chrome-devtools-axi")).toEqual([
+      updated,
+      false,
+    ]);
+  });
+
+  it("inserts before a following array-of-tables or subtable header", () => {
+    const input =
+      '[hooks]\nturn_end = "~/bin/notify"\n[[profiles]]\nname = "default"\n';
+    const [updated, changed] = computeJcodeConfigUpdate(
+      input,
+      "chrome-devtools-axi",
+    );
+    expect(changed).toBe(true);
+    expect(updated).toBe(
+      '[hooks]\nturn_end = "~/bin/notify"\nsession_start = ["chrome-devtools-axi"]\n[[profiles]]\nname = "default"\n',
+    );
+  });
+
+  it("updates top-level dotted hooks.session_start in place without duplicating [hooks]", () => {
+    const input =
+      'hooks.session_start = "~/bin/user-hook"\n\n[model]\nname = "x"\n';
+    const [updated, changed] = computeJcodeConfigUpdate(
+      input,
+      "chrome-devtools-axi",
+    );
+    expect(changed).toBe(true);
+    expect(updated).toBe(
+      'hooks.session_start = ["~/bin/user-hook", "chrome-devtools-axi"]\n\n[model]\nname = "x"\n',
+    );
+  });
+
+  it("preserves CRLF line endings", () => {
+    const input = '[model]\r\nname = "claude"\r\n';
+    const [updated, changed] = computeJcodeConfigUpdate(
+      input,
+      "chrome-devtools-axi",
+    );
+    expect(changed).toBe(true);
+    expect(updated).toBe(
+      '[model]\r\nname = "claude"\r\n\r\n[hooks]\r\nsession_start = ["chrome-devtools-axi"]\r\n',
+    );
+  });
+
+  it("throws on unsupported non-string session_start values", () => {
+    expect(() =>
+      computeJcodeConfigUpdate(
+        "[hooks]\nsession_start = 123\n",
+        "chrome-devtools-axi",
+      ),
+    ).toThrow(/expected string or array of strings/i);
+  });
+});
+
+describe("installJcodeSessionStartHook", () => {
+  it("writes and idempotently updates $JCODE_HOME/config.toml for packaged entrypoints", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "cdt-axi-jcode-"));
+    try {
+      const execPath = "/opt/pkg/dist/bin/chrome-devtools-axi.js";
+      const configPath = join(tempDir, "config.toml");
+
+      writeFileSync(
+        configPath,
+        '[model]\nname = "claude"\n\n[hooks]\nsession_start = "~/bin/existing"\n',
+        "utf-8",
+      );
+
+      const errors: string[] = [];
+      installJcodeSessionStartHook({
+        execPath,
+        jcodeHome: tempDir,
+        env: { PATH: "" },
+        onError: (msg) => errors.push(msg),
+      });
+      expect(errors).toEqual([]);
+
+      const afterFirst = readFileSync(configPath, "utf-8");
+      expect(afterFirst).toBe(
+        `[model]\nname = "claude"\n\n[hooks]\nsession_start = ["~/bin/existing", "${execPath}"]\n`,
+      );
+
+      installJcodeSessionStartHook({
+        execPath,
+        jcodeHome: tempDir,
+        env: { PATH: "" },
+        onError: (msg) => errors.push(msg),
+      });
+      expect(errors).toEqual([]);
+      expect(readFileSync(configPath, "utf-8")).toBe(afterFirst);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips dev TypeScript entrypoints without writing config.toml", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "cdt-axi-jcode-dev-"));
+    try {
+      const configPath = join(tempDir, "config.toml");
+      installJcodeSessionStartHook({
+        execPath: "/repo/bin/chrome-devtools-axi.ts",
+        jcodeHome: tempDir,
+        env: { PATH: "" },
+      });
+      expect(() => readFileSync(configPath, "utf-8")).toThrow();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("surfaces Jcode TOML parse errors through installHooksOrThrow", () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "cdt-axi-jcode-err-"));
+    try {
+      const configPath = join(tempDir, "config.toml");
+      writeFileSync(configPath, "[hooks]\nsession_start = 42\n", "utf-8");
+
+      expect(() =>
+        installHooksOrThrow({
+          execPath: "/opt/pkg/dist/bin/chrome-devtools-axi.js",
+          jcodeHome: tempDir,
+          env: { PATH: "" },
+        }),
+      ).toThrow(configPath);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("setup CLI output and help documentation", () => {
+  it("documents Jcode support in setup command help", () => {
+    const help = getCommandHelp("setup");
+    expect(help).toContain("Jcode");
+    expect(help).toContain("$JCODE_HOME/config.toml");
+    expect(help).toContain("~/.jcode/config.toml");
+  });
+
+  it("includes Jcode in setup hooks CLI output", async () => {
+    let output = "";
+    await main({
+      argv: ["setup", "hooks"],
+      stdout: {
+        write: (chunk: string | Uint8Array) => {
+          output +=
+            typeof chunk === "string"
+              ? chunk
+              : Buffer.from(chunk).toString("utf-8");
+          return true;
+        },
+      },
+    });
+
+    expect(output).toContain("status: installed");
+    expect(output).toContain(
+      "integrations: Claude Code, Codex, OpenCode, Jcode",
+    );
+    expect(output).toContain("Restart your agent session");
   });
 });
 

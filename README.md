@@ -52,7 +52,8 @@ Just ask for anything that needs a real browser - opening a page, clicking throu
 For ordinary web search, curl-able pages, or static extraction, the skill tells agents to skip Chrome and use simpler fetch/curl-style tooling.
 The skill frontmatter also includes Hermes Agent metadata (`author` plus `metadata.hermes` tags/category) so Hermes can list it as a first-class browser automation skill; other harnesses ignore those extra fields.
 
-`-g` installs the skill for all projects (`~/.claude/skills/`, for example); drop it to install for the current project only (`.claude/skills/`).
+`-g` installs the skill for all projects (`~/.claude/skills/` or `~/.jcode/skills/`, for example); drop it to install for the current project only (`.claude/skills/` or `.jcode/skills/`).
+For **Jcode**, you can also copy or symlink `skills/chrome-devtools-axi` into `~/.jcode/skills/chrome-devtools-axi` (or `$JCODE_HOME/skills/chrome-devtools-axi`).
 
 ## What Agent Sees
 
@@ -99,7 +100,8 @@ npm install -g chrome-devtools-axi
 chrome-devtools-axi setup hooks
 ```
 
-This installs a `SessionStart` hook for **Claude Code**, **Codex**, and **OpenCode** that surfaces the current browser session and usage guidance at the start of each session.
+This installs a `SessionStart` hook for **Claude Code**, **Codex**, **OpenCode**, and **Jcode** that surfaces the current browser session and usage guidance at the start of each session.
+For Jcode, it updates `[hooks].session_start` in `$JCODE_HOME/config.toml` (default `~/.jcode/config.toml`) while preserving existing hooks and other configuration sections.
 **Restart your agent session after running this** so the new hook takes effect.
 
 Development entrypoints such as `pnpm run dev` and `bin/chrome-devtools-axi.ts` are guarded from accidental hook installation.
